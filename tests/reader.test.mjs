@@ -87,6 +87,9 @@ class MiniNode {
   get textContent() {
     return this.childNodes.map((c) => (c.nodeType === 3 ? c.data : c.textContent)).join("");
   }
+  set textContent(value) {
+    this.childNodes = [new MiniText(String(value), this.ownerDocument)];
+  }
   querySelectorAll(selector) {
     const groups = selector.split(",").map((s) => s.trim()).filter(Boolean);
     const out = [];
@@ -150,6 +153,9 @@ class MiniElement extends MiniNode {
   }
   hasAttribute(name) {
     return this.getAttribute(name) !== null;
+  }
+  click() {
+    if (!this.hasAttribute("disabled")) this.onclick?.();
   }
   get href() {
     return this.getAttribute("href") || "";
@@ -506,7 +512,6 @@ function startReader(data) {
     el.hidden = el.hasAttribute("hidden");
     el.addEventListener = () => {};
     el.focus = () => { doc.activeElement = el; };
-    Object.defineProperty(el, "textContent", { writable: true, value: el.textContent });
   }
   const book = get("book");
   book.getBoundingClientRect = () => ({ left: 0 });
@@ -529,8 +534,38 @@ function startReader(data) {
     getComputedStyle: () => ({ direction: "ltr" }),
   });
   const key = (key) => events.keydown({ key, target: doc.body, preventDefault() {} });
-  return { get, key, messages };
+  return { get, key, messages, updateQueue: window.updateQueue };
 }
+
+test("queue picks wait for the full list and the Saved control reverses dated rows", () => {
+  const { get, key, messages, updateQueue } = startReader({ mode: "start", prefs: { queueLocation: "new" } });
+  const items = [
+    { id: "a", title: "A", savedTime: 1700000000 },
+    { id: "b", title: "B", savedTime: 1500000000 },
+    { id: "c", title: "C" },
+  ];
+  const order = () => get("queue").querySelectorAll("button[data-id]").map(el => el.getAttribute("data-id"));
+  updateQueue({ state: "loading", location: "new", items: items.slice(0, 1), complete: false });
+  key("x");
+  assert.deepEqual(messages, [{ type: "queue", location: "new" }]);
+  updateQueue({ state: "progress", location: "new", message: "Loading more" });
+  assert.equal(get("queue-progress").textContent, "Loading more");
+  updateQueue({ state: "ready", location: "new", items, complete: true });
+  assert.deepEqual(order(), ["a", "b", "c"]);
+  assert.match(get("queue").textContent, /Inbox 3/);
+  get("sort-saved").click();
+  assert.deepEqual(order(), ["b", "a", "c"]);
+  assert.equal(messages.at(-1).prefs.oldestFirst, true);
+  key("n");
+  key("O");
+  key("x");
+  key("s");
+  assert.deepEqual(messages.slice(-4), ["newest", "oldest", "alternate", "random"].map(choice => ({
+    type: "pickDoc", choice, location: "new",
+  })));
+  updateQueue({ state: "ready", location: "later", items: [] });
+  assert.deepEqual(order(), ["b", "a", "c"], "a background response cannot replace another queue");
+});
 
 test("an article boots through sanitization, layout and page turns", () => {
   const article = { title: "Example", content: '<p id="status">The article body</p><script>bad()</script>' };

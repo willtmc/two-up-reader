@@ -43,6 +43,8 @@ enum CoreTests {
         testMatchesExpectedReaderURL(t)
         testReadwiseURLs(t)
         testSlimDoc(t)
+        testQueuePages(t)
+        testQueuePicks(t)
         testJsonLiteral(t)
         testThemeWindowAppearance(t)
 
@@ -289,6 +291,78 @@ enum CoreTests {
             t.expectNil(slimDoc(["id": "x", "category": badCategory]), "rejects category '\(badCategory)'")
         }
         t.expectNil(slimDoc(["id": "x"]), "rejects missing category")
+    }
+
+    static func testQueuePages(_ t: TestRunner) {
+        let load = QueuePages()
+        do {
+            // Each response's count includes formats the reader skips and decreases as we page.
+            var start = 0
+            repeat {
+                let end = min(start + 100, 1481)
+                let rows = (start..<end).map { ["id": "d\($0)", "category": $0 < 31 ? "pdf" : "article"] }
+                var page: [String: Any] = ["results": rows, "count": 1481 - start, "nextPageCursor": NSNull()]
+                if end < 1481 { page["nextPageCursor"] = "cursor-\(end)" }
+                try load.append(page)
+                start = end
+            } while load.cursor != nil
+            t.expectEqual(load.items.count, 1450, "loads all 15 pages before reporting the readable count")
+            t.expectEqual(load.items.last?["id"] as? String, "d1480", "keeps the very last item")
+
+            let refreshed = QueuePages()
+            let first = ["id": "first", "category": "rss"]
+            let second = ["id": "second", "category": "article"]
+            try refreshed.append(["results": [["category": "pdf", "id": "p"]], "nextPageCursor": "a"])
+            t.expectEqual(refreshed.cursor, "a", "a fully filtered page still advances")
+            try refreshed.append(["results": [first, first, second], "nextPageCursor": "b"])
+            t.expectEqual(refreshed.items.count, 2, "deduplicates by document ID")
+            refreshed.excludeArchived("first")
+            refreshed.excludeArchived("third")
+            try refreshed.append(["results": [first, second, ["id": "third", "category": "email"]]])
+            t.expectEqual(refreshed.items.compactMap { $0["id"] as? String }, ["second"], "refresh cannot restore archived items")
+            t.expectNil(refreshed.cursor, "missing next cursor completes a pass")
+            do {
+                try refreshed.append(["results": [], "nextPageCursor": "a"])
+                t.expect(false, "repeated cursor must not loop")
+            } catch QueuePages.PageError.repeatedCursor {}
+            do {
+                try QueuePages().append([:])
+                t.expect(false, "missing results must not replace a complete cache")
+            } catch QueuePages.PageError.malformed {}
+        } catch {
+            t.expect(false, "unexpected queue page error: \(error)")
+        }
+    }
+
+    static func testQueuePicks(_ t: TestRunner) {
+        let load = QueuePages()
+        let rows = [
+            ["id": "b", "category": "article", "saved_at": "2025-05-04T12:00:00.200000+00:00"],
+            ["id": "e", "category": "article", "saved_at": "bad date"],
+            ["id": "d", "category": "email", "saved_at": "2016-05-04T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"],
+            ["id": "a", "category": "rss", "saved_at": "2025-05-04T07:00:00.300000-05:00"],
+            ["id": "c", "category": "article", "saved_at": "invalid", "created_at": "2024-01-01T00:00:00Z"],
+        ]
+        do { try load.append(["results": rows]) } catch { t.expect(false, "date sample should load") }
+        let sorted = load.newestFirst
+        t.expectEqual(sorted.compactMap { $0["id"] as? String }, ["a", "b", "c", "d", "e"], "sort by saved date with offsets, fallback and undated items")
+        var picker = QueuePicker()
+        for pick in [QueuePick.newest, .oldest, .alternate, .random] {
+            t.expectNil(picker.pick(pick, from: []), "no pick from an empty queue")
+        }
+        t.expectEqual(picker.pick(.newest, from: sorted), "a", "newest save")
+        t.expectEqual(picker.pick(.oldest, from: sorted), "d", "oldest save ignores missing date")
+        t.expectEqual(picker.pick(.alternate, from: sorted), "b", "alternate can follow manual picks")
+        let dated = Array(sorted.prefix(4))
+        var alternating = QueuePicker()
+        let picks = (0..<5).compactMap { _ in alternating.pick(.alternate, from: dated) }
+        t.expectEqual(picks, ["a", "d", "b", "c", "a"], "alternate walks inward, then starts a new pass")
+        t.expectEqual(alternating.pick(.alternate, from: Array(dated.dropFirst())), "d", "after archiving newest, switch to oldest")
+        t.expectEqual(picker.pick(.random, from: [sorted[4]]), "e", "even an undated item can be sampled")
+        let nextWasOldest = picker.oldestNext
+        let randomID = picker.pick(.random, from: sorted)
+        t.expect(sorted.contains { ($0["id"] as? String) == randomID }, "random selects a real queue item")
+        t.expectEqual(picker.oldestNext, nextWasOldest, "random doesn't change the next alternating side")
     }
 
     static func testJsonLiteral(_ t: TestRunner) {

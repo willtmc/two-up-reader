@@ -185,7 +185,79 @@ func slimDoc(_ raw: [String: Any]) -> [String: Any]? {
     for key in ["title", "author", "site_name", "source_url", "word_count", "reading_progress"] {
         if let value = raw[key], !(value is NSNull) { out[key] = value }
     }
+    // A later edit or highlight shouldn't make an old save look new.
+    for field in ["saved_at", "created_at"] {
+        guard let stamp = raw[field] as? String,
+              let date = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(stamp))
+                  ?? (try? Date.ISO8601FormatStyle().parse(stamp)) else { continue }
+        out["savedTime"] = date.timeIntervalSince1970
+        break
+    }
     return out
+}
+
+// One pass through a Reader location. Only the cursor determines when it is complete.
+final class QueuePages {
+    enum PageError: Error { case malformed, repeatedCursor }
+
+    var waitMessage: String?
+    private(set) var cursor: String?
+    private(set) var items: [[String: Any]] = []
+    private var cursors = Set<String>()
+    private var ids = Set<String>()
+
+    var newestFirst: [[String: Any]] {
+        items.sorted { lhs, rhs in
+            let a = lhs["savedTime"] as? Double ?? -.infinity
+            let b = rhs["savedTime"] as? Double ?? -.infinity
+            if a != b { return a > b }
+            return (lhs["id"] as? String ?? "") > (rhs["id"] as? String ?? "")
+        }
+    }
+
+    func append(_ page: [String: Any]) throws {
+        guard let results = page["results"] as? [[String: Any]] else { throw PageError.malformed }
+        if let next = page["nextPageCursor"], !(next is NSNull) {
+            guard let value = next as? String, !value.isEmpty else { throw PageError.malformed }
+            guard cursors.insert(value).inserted else { throw PageError.repeatedCursor }
+            cursor = value
+        } else {
+            cursor = nil
+        }
+        for raw in results {
+            guard let item = slimDoc(raw), let id = item["id"] as? String, ids.insert(id).inserted else { continue }
+            items.append(item)
+        }
+    }
+
+    func excludeArchived(_ id: String) {
+        ids.insert(id)
+        items.removeAll { $0["id"] as? String == id }
+    }
+}
+
+enum QueuePick: String { case newest, oldest, alternate, random }
+
+// Kept per queue for this session. Going back without archiving still advances Alternate.
+struct QueuePicker {
+    private var used = Set<String>()
+    private(set) var oldestNext = false
+
+    mutating func pick(_ choice: QueuePick, from newestFirst: [[String: Any]]) -> String? {
+        if choice == .random { return newestFirst.randomElement()?["id"] as? String }
+        let oldest = choice == .oldest || (choice == .alternate && oldestNext)
+        let dated = newestFirst.prefix { $0["savedTime"] != nil }
+        let ordered = dated.isEmpty ? newestFirst[...] : dated
+        let available: ([String: Any]) -> Bool = { [used] doc in
+            choice != .alternate || !used.contains(doc["id"] as? String ?? "")
+        }
+        let candidate = oldest ? ordered.last(where: available) : ordered.first(where: available)
+        if candidate == nil { used.removeAll() }
+        guard let id = (candidate ?? (oldest ? ordered.last : ordered.first))?["id"] as? String else { return nil }
+        used.insert(id)
+        oldestNext = !oldest
+        return id
+    }
 }
 
 func jsonLiteral(_ object: Any) -> String {

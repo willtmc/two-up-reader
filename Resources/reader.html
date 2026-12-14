@@ -124,7 +124,8 @@ body.idle #clip, body.idle #clip * { cursor: none !important; }
 #panel .muted { color: var(--muted); margin: 0; text-align: center; }
 #panel .keys { font-size: 12.5px; line-height: 1.7; }
 #queue { width: 100%; margin-top: 12px; }
-#queue .head { display: flex; align-items: center; gap: 16px; border-bottom: 1px solid var(--rule); padding-bottom: 8px; }
+#queue .controls { position: sticky; top: 0; z-index: 1; background: var(--bg); border-bottom: 1px solid var(--rule); }
+#queue .head { display: flex; align-items: center; gap: 16px; padding: 8px 0; }
 #queue .tabs { display: flex; align-items: baseline; gap: 16px; }
 #queue .tab {
   background: none; border: 0; padding: 4px 2px; border-radius: 4px;
@@ -137,15 +138,32 @@ body.idle #clip, body.idle #clip * { cursor: none !important; }
   color: var(--muted); font: inherit; font-size: 13px; cursor: pointer;
 }
 #queue .tools button.confirm-danger { color: var(--err); font-weight: 600; }
+#queue .picks {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 0 12px;
+  font-size: 13px; color: var(--muted);
+}
+#queue .picks button {
+  padding: 5px 10px; border-radius: 7px; min-height: 32px;
+  background: transparent; color: var(--fg); border: 1px solid var(--border);
+}
+#queue .picks button:disabled { opacity: 0.5; cursor: default; }
+#queue .picks button:enabled:hover { background: color-mix(in srgb, var(--fg) 7%, transparent); }
+#queue .picks kbd { color: var(--muted); opacity: 1; }
+#queue #sort-saved { margin-left: auto; color: var(--muted); border-color: transparent; }
+#queue #queue-progress { margin: 0; font-size: 13px; color: var(--muted); }
+#queue #queue-progress:not(:empty) { padding-bottom: 10px; }
 #queue ol { list-style: none; margin: 0; padding: 0; }
 #queue .doc {
-  display: block; width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--rule);
+  display: flex; justify-content: space-between; gap: 18px; align-items: baseline;
+  width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--rule);
+  scroll-margin-top: 148px; overflow-wrap: anywhere;
   border-radius: 0; padding: 12px 8px; color: var(--fg); cursor: pointer; font: inherit;
 }
 #queue .doc:hover, #queue .doc:focus-visible { background: color-mix(in srgb, var(--fg) 6%, transparent); }
 #queue .doc:focus-visible { outline-offset: -2px; }
 #queue .doc .t { display: block; font-family: "Iowan Old Style", Georgia, serif; font-size: 18px; line-height: 1.3; }
 #queue .doc .m { display: block; margin-top: 3px; font-size: 12.5px; color: var(--muted); }
+#queue .doc time { flex: none; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 #queue .note { color: var(--muted); padding: 14px 8px; margin: 0; }
 #queue .connect { display: flex; flex-direction: column; gap: 10px; padding: 14px 0; }
 #queue .connect p { margin: 0; color: var(--muted); }
@@ -221,6 +239,9 @@ kbd { font: 11px -apple-system, sans-serif; opacity: 0.85; margin-left: 4px; }
     </div>
     <table>
       <tbody>
+        <tr><th scope="row">N / O</th><td>Read the newest / oldest save in the queue</td></tr>
+        <tr><th scope="row">X</th><td>Alternate between newest and oldest saves</td></tr>
+        <tr><th scope="row">S</th><td>Read a random item from the queue</td></tr>
         <tr><th scope="row">→ ↓ space · click right</th><td>Next spread</td></tr>
         <tr><th scope="row">← ↑ ⇧space · click left</th><td>Previous spread</td></tr>
         <tr><th scope="row">Home / End</th><td>First / last spread</td></tr>
@@ -400,7 +421,8 @@ window.addEventListener("keydown", (e) => {
 function initPanel() {
   panelEl.hidden = false;
   if (D.mode === "loading") {
-    panelEl.innerHTML = `<div class="wrap center"><div class="spinner" aria-hidden="true"></div><p class="muted" role="status">Loading ${esc(host(D.url))}…</p><p class="muted keys">Esc: cancel</p></div>`;
+    const loading = D.message || (D.url ? `Loading ${host(D.url)}…` : "Loading…");
+    panelEl.innerHTML = `<div class="wrap center"><div class="spinner" aria-hidden="true"></div><p class="muted" role="status">${esc(loading)}</p><p class="muted keys">Esc to cancel</p></div>`;
     return;
   }
   const isError = D.mode === "error";
@@ -424,6 +446,20 @@ function initPanel() {
 }
 
 const LOCATIONS = [["new", "Inbox"], ["later", "Later"], ["shortlist", "Shortlist"]];
+const PICKS = [
+  ["newest", "Newest", "N", "Read the most recently saved item"],
+  ["oldest", "Oldest", "O", "Read the earliest saved item"],
+  ["alternate", "Alternate", "X", "Take turns from both ends, skipping previous picks this session"],
+  ["random", "Random", "S", "Read a random item from this queue"],
+];
+const savedDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+function queueRows(items, oldestFirst) {
+  if (!oldestFirst) return items;
+  // Swift supplies newest first, followed by any items without a usable date.
+  const dated = items.filter(d => Number.isFinite(d.savedTime));
+  return dated.reverse().concat(items.slice(dated.length));
+}
 
 function selectQueueTab(loc) {
   prefs.queueLocation = loc;
@@ -432,18 +468,23 @@ function selectQueueTab(loc) {
 }
 
 window.updateQueue = (q) => {
-  clearTimeout(disconnectTimer);
   const location = prefs.queueLocation || "later";
   if (q.location && q.location !== location) return;
   const box = $("queue");
   if (!box) return;
+  if (q.state === "progress") {
+    const progress = $("queue-progress");
+    if (progress) progress.textContent = q.message;
+    return;
+  }
+  clearTimeout(disconnectTimer);
   const focused = document.activeElement;
   const prevDocs = [...box.querySelectorAll(".doc")];
   const focusedDoc = focused?.closest?.("#queue .doc");
   const focusedDocID = focusedDoc?.dataset.id || null;
   const focusedDocIdx = focusedDoc ? prevDocs.indexOf(focusedDoc) : -1;
   const focusedTab = focused?.closest?.("#queue .tab") ? location : null;
-  const focusedToolID = focused?.closest?.("#queue .tools button")?.id || null;
+  const focusedToolID = focused?.closest?.("#queue .controls button")?.id || null;
   const wasInsideQueue = Boolean(focused?.closest?.("#queue"));
 
   if (q.state === "needsToken") {
@@ -459,22 +500,47 @@ window.updateQueue = (q) => {
   }
 
   const items = q.items || [];
+  const complete = q.complete ?? q.state === "ready";
   const tabs = LOCATIONS.map(([key, label]) => {
     const active = key === location;
-    const count = active && q.state === "ready" ? ` ${items.length}` : "";
+    const count = active && complete ? ` ${items.length.toLocaleString()}` : "";
     return `<button type="button" class="tab${active ? " on" : ""}" role="tab" aria-selected="${active}" tabindex="${active ? "0" : "-1"}" data-loc="${key}">${label}${count}</button>`;
   }).join("");
-  const rows = items.map((d) => {
+  const picks = PICKS.map(([id, label, key, hint]) => {
+    const next = id === "alternate" ? `. Next up is the ${q.oldestNext ? "oldest" : "newest"} remaining save.` : "";
+    return `<button type="button" id="pick-${id}" title="${hint}${next}" aria-keyshortcuts="${key}" ${complete && items.length ? "" : "disabled"}>${label}<kbd aria-hidden="true">${key}</kbd></button>`;
+  }).join("");
+  const rows = queueRows(items, prefs.oldestFirst).map((d) => {
     const minutes = d.word_count ? `${Math.max(1, Math.round(d.word_count / 230))} min` : "";
     const progress = d.reading_progress > 0.02 ? `${Math.round(d.reading_progress * 100)}% read` : "";
     const meta = [d.site_name || host(d.source_url), d.author, minutes, progress].filter(Boolean).map(esc).join(" · ");
-    return `<li><button type="button" class="doc" data-id="${esc(d.id)}"><span class="t">${esc(d.title || d.source_url || "Untitled")}</span><span class="m">${meta}</span></button></li>`;
+    const date = Number.isFinite(d.savedTime) ? `<time><span class="sr-only">Saved </span>${savedDate.format(d.savedTime * 1000)}</time>` : "";
+    return `<li><button type="button" class="doc" data-id="${esc(d.id)}"><span><span class="t">${esc(d.title || d.source_url || "Untitled")}</span><span class="m">${meta}</span></span>${date}</button></li>`;
   }).join("");
   let note = "";
-  if (q.state === "loading") note = `<p class="note">Loading…</p>`;
-  else if (q.state === "error") note = `<p class="note err" role="alert">${esc(q.message)}</p>`;
-  else if (!items.length) note = `<p class="note">Nothing here.</p>`;
-  box.innerHTML = `<div class="head"><div class="tabs" role="tablist" aria-label="Queue sections">${tabs}</div><div class="tools"><button id="refresh" type="button">Refresh</button><button id="disconnect" type="button">Disconnect</button></div></div>${note}<ol role="list">${rows}</ol>`;
+  if (q.state === "error") note = `<p class="note err" role="alert">${esc(q.message)}</p>`;
+  else if (!items.length && q.state === "ready") note = `<p class="note">Nothing here.</p>`;
+  const sortTitle = prefs.oldestFirst ? "Show newest saves first" : "Show oldest saves first";
+  box.innerHTML = `<div class="controls">
+    <div class="head">
+      <div class="tabs" role="tablist" aria-label="Queue sections">${tabs}</div>
+      <div class="tools"><button id="refresh" type="button" ${q.state === "loading" ? "disabled" : ""}>Refresh</button><button id="disconnect" type="button">Disconnect</button></div>
+    </div>
+    <div class="picks" role="group" aria-label="Choose what to read">Read ${picks}
+      <button id="sort-saved" type="button" title="${sortTitle}" aria-label="${sortTitle}">Saved ${prefs.oldestFirst ? "↑" : "↓"}</button>
+    </div>
+    <p id="queue-progress" role="status">${q.state === "loading" ? esc(q.message) : ""}</p>
+  </div>${note}<ol role="list">${rows}</ol>`;
+
+  for (const [choice] of PICKS) {
+    $("pick-" + choice).onclick = () => post("pickDoc", { location, choice });
+  }
+  $("sort-saved").onclick = () => {
+    prefs.oldestFirst = !prefs.oldestFirst;
+    savePrefs();
+    window.updateQueue({ ...q, message: q.state === "loading" ? $("queue-progress").textContent : q.message });
+    panelEl.scrollTop = 0;
+  };
 
   box.querySelectorAll(".tab").forEach((b) => {
     b.onclick = () => selectQueueTab(b.dataset.loc);
@@ -523,6 +589,12 @@ window.updateQueue = (q) => {
 };
 
 function handleQueueKey(e) {
+  const pick = PICKS.find(([, , key]) => key === e.key.toUpperCase());
+  if (pick) {
+    e.preventDefault();
+    if (!e.repeat) $("pick-" + pick[0])?.click();
+    return;
+  }
   const activeTab = e.target?.closest?.("#queue .tab");
   if (activeTab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
     const tabs = [...document.querySelectorAll("#queue .tab")];
