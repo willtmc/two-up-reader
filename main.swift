@@ -84,7 +84,10 @@ enum Keychain {
     }
 }
 
-struct ReadwiseError: LocalizedError { let errorDescription: String? }
+struct ReadwiseError: LocalizedError {
+    let errorDescription: String?
+    var retryAfter: Int?
+}
 
 @MainActor
 func readwiseRequest(
@@ -110,8 +113,9 @@ func readwiseRequest(
             if status == 401 || status == 403 {
                 result = .failure(ReadwiseError(errorDescription: "Readwise rejected the token. Reconnect with a fresh one."))
             } else if status == 429 {
-                let wait = http?.value(forHTTPHeaderField: "Retry-After") ?? "a few"
-                result = .failure(ReadwiseError(errorDescription: "Readwise rate limit hit. Try again in \(wait) seconds."))
+                let delay = http?.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? 60
+                result = .failure(ReadwiseError(errorDescription: "Readwise is busy. Try again in \(delay) seconds.",
+                                                retryAfter: max(1, delay)))
             } else if !(200..<300).contains(status) {
                 result = .failure(ReadwiseError(errorDescription: "Readwise returned HTTP \(status)."))
             } else {
@@ -155,6 +159,7 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var reader: WKWebView!
+    private var backButton: NSButton!
     // Off-screen-ish view that loads the source page; the reader covers it.
     var loader: WKWebView!
     var template = ""
@@ -172,8 +177,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var showingQueue = false
     var queueLocation = "later"
     var queueCache: [String: QueueCache] = [:]
-    var queueRevision = 0
-    var queueFetchToken = 0
+    var queueLoads: [String: QueuePages] = [:]
+    var queuePickers: [String: QueuePicker] = [:]
 
     private let preferFullScreenKey = "preferFullScreen"
 
@@ -238,6 +243,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
         window.contentView!.addSubview(loader)
         window.contentView!.addSubview(reader)
+
+        // Keep a way out even when the reader script or its WebKit process fails.
+        backButton = NSButton(title: "Back to Queue", target: self, action: #selector(backToQueueAction))
+        backButton.controlSize = .large
+        backButton.toolTip = "Return to the queue without archiving (⌘[)"
+        backButton.translatesAutoresizingMaskIntoConstraints = false
+        window.contentView!.addSubview(backButton)
+        NSLayoutConstraint.activate([
+            backButton.leadingAnchor.constraint(equalTo: reader.leadingAnchor, constant: 20),
+            backButton.centerYAnchor.constraint(equalTo: reader.bottomAnchor, constant: -36),
+        ])
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(reader)
         NSApp.activate(ignoringOtherApps: true)
@@ -303,6 +319,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             item("Quit TwoUp", #selector(NSApplication.terminate(_:)), "q"),
         ])
         submenu("File", [
+            item("Back to Queue", #selector(backToQueueAction), "["),
+            .separator(),
             item("Open URL…", #selector(openURLAction), "l"),
             item("Read Front Browser Tab", #selector(grabAction), "b"),
             item("Open Original in Browser", #selector(originalAction), "o"),
@@ -328,6 +346,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         NSApp.mainMenu = main
     }
 
+    @objc func backToQueueAction() {
+        if !showingQueue { showStart() }
+    }
     @objc func openURLAction() { showStart(focusUrl: true) }
     @objc func grabAction() { grabBrowserTab() }
     @objc func originalAction() {
@@ -365,12 +386,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func render(_ mode: String, article: [String: Any]? = nil, url: URL? = nil, message: String? = nil, focusUrl: Bool = false) {
         showingQueue = mode == "start" || mode == "error"
+        backButton.isHidden = showingQueue
+        backButton.title = mode == "loading" ? "Cancel Loading" : "Back to Queue"
         var data: [String: Any] = ["mode": mode, "prefs": prefs()]
         if let article { data["article"] = article }
         if let url { data["url"] = url.absoluteString }
         if let message { data["message"] = message }
         if focusUrl { data["focusUrl"] = true }
         if mode == "article" {
+            data["requestID"] = token
             if let currentDocID { data["docId"] = currentDocID }
             if let dir = article?["dir"] as? String, !dir.isEmpty { data["dir"] = dir }
         }
@@ -471,49 +495,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         reader.evaluateJavaScript("window.archiveFailed && window.archiveFailed(\(jsonLiteral(id)), \(jsonLiteral(message)))")
     }
 
+    func showQueue(_ location: String, error: String? = nil, progressOnly: Bool = false) {
+        guard showingQueue, queueLocation == location else { return }
+        let cached = queueCache[location]
+        let load = queueLoads[location]
+        var state: [String: Any] = ["location": location]
+        if let load {
+            let action = cached == nil ? "Loading" : "Refreshing"
+            state["message"] = load.waitMessage ?? "\(action) · \(load.items.count.formatted()) readable items found…"
+        }
+        if progressOnly {
+            state["state"] = "progress"
+        } else {
+            state["state"] = load == nil ? "ready" : "loading"
+            state["complete"] = cached != nil
+            state["items"] = cached?.items ?? load?.newestFirst ?? []
+            state["oldestNext"] = queuePickers[location]?.oldestNext ?? false
+            if let error {
+                state["state"] = "error"
+                state["message"] = error
+            }
+        }
+        pushQueue(state)
+    }
+
     func serveQueue(force: Bool) {
         let location = queueLocation
+        if queueLoads[location] != nil {
+            showQueue(location)
+            return
+        }
         guard let key = Keychain.get() else {
             pushQueue(["state": "needsToken"])
             return
         }
-        if let cached = queueCache[location] {
-            pushQueue(["state": "ready", "location": location, "items": cached.items])
-            if !force && Date().timeIntervalSince(cached.fetchedAt) < 120 { return }
-        } else {
-            pushQueue(["state": "loading", "location": location, "items": []])
+        if !force, let cached = queueCache[location], Date().timeIntervalSince(cached.fetchedAt) < 120 {
+            showQueue(location)
+            return
         }
-        queueFetchToken += 1
-        fetchQueue(location, key: key, cursor: nil, items: [], pagesLeft: 3, fetchToken: queueFetchToken)
+        let load = QueuePages()
+        queueLoads[location] = load
+        showQueue(location)
+        fetchQueue(location, key: key, load: load)
     }
 
-    func fetchQueue(_ location: String, key: String, cursor: String?, items: [[String: Any]], pagesLeft: Int, fetchToken: Int) {
-        let revision = queueRevision
+    func fetchQueue(_ location: String, key: String, load: QueuePages) {
+        func failQueue(_ message: String) {
+            queueLoads[location] = nil
+            showQueue(location, error: message)
+        }
         var queryItems = [URLQueryItem(name: "location", value: location)]
-        if let cursor {
+        if let cursor = load.cursor {
             queryItems.append(URLQueryItem(name: "pageCursor", value: cursor))
         }
         guard let url = readwiseEndpointURL(path: "/api/v3/list/", queryItems: queryItems) else {
-            pushQueue(["state": "error", "location": location, "message": "Invalid Readwise queue request.",
-                       "items": queueCache[location]?.items ?? []])
+            failQueue("Invalid Readwise queue request.")
             return
         }
         readwiseRequest(url, token: key) { [weak self] result in
-            guard let self, self.queueRevision == revision, self.queueFetchToken == fetchToken else { return }
+            // Disconnecting or changing accounts discards the entire pass, including pending retries.
+            guard let self, self.queueLoads[location] === load else { return }
             switch result {
             case .failure(let error):
-                self.pushQueue(["state": "error", "location": location, "message": error.localizedDescription,
-                                "items": self.queueCache[location]?.items ?? []])
-            case .success(let json):
-                let all = items + (json["results"] as? [[String: Any]] ?? []).compactMap(slimDoc)
-                if let next = json["nextPageCursor"] as? String, pagesLeft > 1 {
-                    self.fetchQueue(location, key: key, cursor: next, items: all, pagesLeft: pagesLeft - 1, fetchToken: fetchToken)
+                guard let delay = (error as? ReadwiseError)?.retryAfter else {
+                    failQueue(error.localizedDescription)
                     return
                 }
-                self.queueCache[location] = QueueCache(items: all, fetchedAt: Date())
-                if self.queueLocation == location {
-                    self.pushQueue(["state": "ready", "location": location, "items": all])
+                load.waitMessage = "Readwise is busy. Resuming in \(delay) seconds…"
+                self.showQueue(location, progressOnly: true)
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard let self, self.queueLoads[location] === load else { return }
+                    self.fetchQueue(location, key: key, load: load)
                 }
+            case .success(let json):
+                let firstPage = load.cursor == nil
+                do {
+                    try load.append(json)
+                } catch {
+                    failQueue("Readwise returned an incomplete list. Refresh to try again.")
+                    return
+                }
+                if load.cursor != nil {
+                    // Show the first page promptly. Update just the status while collecting the rest.
+                    load.waitMessage = nil
+                    self.showQueue(location, progressOnly: !firstPage || self.queueCache[location] != nil)
+                    self.fetchQueue(location, key: key, load: load)
+                    return
+                }
+                self.queueCache[location] = QueueCache(items: load.newestFirst, fetchedAt: Date())
+                self.queueLoads[location] = nil
+                self.showQueue(location)
             }
         }
     }
@@ -525,7 +597,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         pending = nil
         currentDocID = nil
         stopLoader()
-        let item = queueCache.values.flatMap(\.items).first { $0["id"] as? String == id }
+        let items = queueCache[queueLocation]?.items ?? queueLoads[queueLocation]?.items ?? []
+        let item = items.first { $0["id"] as? String == id }
         let listedURL = (item?["source_url"] as? String).flatMap(normalizeURL)
         render("loading", url: listedURL)
         guard let url = readwiseEndpointURL(path: "/api/v3/list/", queryItems: [
@@ -539,7 +612,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             guard let self, self.token == t else { return }
             switch result {
             case .failure(let error):
-                self.showStart(message: error.localizedDescription)
+                if let delay = (error as? ReadwiseError)?.retryAfter {
+                    self.render("loading", url: listedURL, message: "Readwise is busy. Retrying in \(delay) seconds…")
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(delay))
+                        guard let self, self.token == t else { return }
+                        self.openDoc(id)
+                    }
+                } else {
+                    self.showStart(message: error.localizedDescription)
+                }
             case .success(let json):
                 guard let doc = (json["results"] as? [[String: Any]])?.first else {
                     self.showStart(message: "That document is no longer in Reader.")
@@ -594,8 +676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 self.archiveFailed(id, message: "Couldn’t \(action). \(error.localizedDescription)")
             case .success:
                 // A list response started before the archive could still contain this document.
-                self.queueRevision += 1
-                self.queueFetchToken += 1
+                for load in self.queueLoads.values { load.excludeArchived(id) }
                 for location in self.queueCache.keys {
                     self.queueCache[location]?.items.removeAll { $0["id"] as? String == id }
                 }
@@ -620,8 +701,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             case .success:
                 if Keychain.set(key) {
                     self.queueCache = [:]
-                    self.queueRevision += 1
-                    self.queueFetchToken += 1
+                    self.queueLoads = [:]
+                    self.queuePickers = [:]
                     self.serveQueue(force: true)
                 } else {
                     self.pushQueue(["state": "needsToken", "message": "Couldn't save the token to your macOS Keychain."])
@@ -778,18 +859,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         case "queue":
             if let location = body["location"] as? String { queueLocation = location }
             serveQueue(force: body["force"] as? Bool ?? false)
+        case "pickDoc":
+            guard showingQueue, body["location"] as? String == queueLocation,
+                  let raw = body["choice"] as? String, let choice = QueuePick(rawValue: raw),
+                  let items = queueCache[queueLocation]?.items,
+                  let id = queuePickers[queueLocation, default: QueuePicker()].pick(choice, from: items) else { return }
+            openDoc(id)
         case "openDoc":
             if let id = body["id"] as? String { openDoc(id) }
         case "archive":
             if let id = body["id"] as? String { archiveCurrent(id, markRead: body["markRead"] as? Bool ?? false) }
-        case "backToQueue": showStart()
+        case "backToQueue": backToQueueAction()
+        case "articleFailed":
+            guard body["requestID"] as? Int == token else { return }
+            showStart(message: "TwoUp couldn’t display this article.", url: currentURL)
         case "token":
             if let value = body["value"] as? String { connectReadwise(value) }
         case "disconnect":
             Keychain.delete()
             queueCache = [:]
-            queueRevision += 1
-            queueFetchToken += 1
+            queueLoads = [:]
+            queuePickers = [:]
             pushQueue(["state": "needsToken"])
         case "exitFullscreen":
             if window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }

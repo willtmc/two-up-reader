@@ -24,7 +24,26 @@ cd two-up-reader
 - **Read a URL:** ⌘L and paste it, or ⌘V a URL anywhere in the app. From a terminal: `open -a TwoUp --args https://example.com/article`.
 - **Read your Reader queue:** paste a token from [readwise.io/access_token](https://readwise.io/access_token) on the start screen. Inbox, Later, and Shortlist appear there.
 
-On the last spread of a Reader article, **Mark as read** saves 100% reading progress, moves the article to Archive, and returns to your queue. **Back to queue** returns directly to the list. For a pasted URL or browser tab, use **Choose another article**.
+### Choosing what to read
+
+TwoUp loads every page of the selected queue and counts the articles, emails, and RSS items it can display. You can start reading from the first page while it loads the rest. The quick picks become available when the full list is ready. During a refresh, you can still use the last complete list.
+
+Click **Saved** to switch between newest and oldest first. TwoUp uses the date you saved the item in Reader, falling back to its creation date if needed. Changing the sort order does not change what the quick picks do.
+
+| Queue control | Key | What opens |
+|---|---|---|
+| Newest | N | The most recent save |
+| Oldest | O | The earliest save |
+| Alternate | X | Newest, oldest, second newest, second oldest, and so on |
+| Random | S | A random item from the whole selected queue |
+
+Press **X** each time you return to the queue to continue alternating. TwoUp tracks Newest, Oldest, and Alternate picks separately for each queue until you quit. Going back without archiving still advances Alternate. Random leaves that sequence alone.
+
+### Reading an article
+
+**Back to Queue** in the lower left returns to the start screen from any spread without archiving or marking anything read. While an article is loading, the same button says **Cancel Loading**. Both the button and **File → Back to Queue** (⌘[) work even if the article fails to render.
+
+Use the arrows beside the spread count to turn pages, or click **Shortcuts** for the full keyboard guide. On the last spread of a Reader article, **Mark as read** saves 100% reading progress, moves the article to Archive, and returns to your queue.
 
 | Key | Action |
 |---|---|
@@ -38,7 +57,9 @@ On the last spread of a Reader article, **Mark as read** saves 100% reading prog
 | A | Archive in Readwise Reader and return to the queue. On the last spread, also mark as read. |
 | ⌘L / ⌘B / ⌘V | New URL / read front browser tab / paste a URL |
 | ? | Show or hide keyboard shortcuts |
-| Esc | Close help, cancel loading, or leave full screen |
+| ⌘[ | Back to queue without archiving |
+| Esc | Close help, cancel loading, or return from an article to the queue. From the queue, leave full screen. |
+| ⌃⌘F | Toggle full screen without leaving the article |
 
 ### Logged-in and paywalled pages
 
