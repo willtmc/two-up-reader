@@ -155,6 +155,7 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var reader: WKWebView!
+    private var backButton: NSButton!
     // Off-screen-ish view that loads the source page; the reader covers it.
     var loader: WKWebView!
     var template = ""
@@ -238,6 +239,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
         window.contentView!.addSubview(loader)
         window.contentView!.addSubview(reader)
+
+        // Keep a way out even when the reader script or its WebKit process fails.
+        backButton = NSButton(title: "Back to Queue", target: self, action: #selector(backToQueueAction))
+        backButton.controlSize = .large
+        backButton.toolTip = "Return to the queue without archiving (⌘[)"
+        backButton.translatesAutoresizingMaskIntoConstraints = false
+        window.contentView!.addSubview(backButton)
+        NSLayoutConstraint.activate([
+            backButton.leadingAnchor.constraint(equalTo: reader.leadingAnchor, constant: 20),
+            backButton.centerYAnchor.constraint(equalTo: reader.bottomAnchor, constant: -36),
+        ])
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(reader)
         NSApp.activate(ignoringOtherApps: true)
@@ -303,6 +315,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             item("Quit TwoUp", #selector(NSApplication.terminate(_:)), "q"),
         ])
         submenu("File", [
+            item("Back to Queue", #selector(backToQueueAction), "["),
+            .separator(),
             item("Open URL…", #selector(openURLAction), "l"),
             item("Read Front Browser Tab", #selector(grabAction), "b"),
             item("Open Original in Browser", #selector(originalAction), "o"),
@@ -328,6 +342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         NSApp.mainMenu = main
     }
 
+    @objc func backToQueueAction() {
+        if !showingQueue { showStart() }
+    }
     @objc func openURLAction() { showStart(focusUrl: true) }
     @objc func grabAction() { grabBrowserTab() }
     @objc func originalAction() {
@@ -365,12 +382,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func render(_ mode: String, article: [String: Any]? = nil, url: URL? = nil, message: String? = nil, focusUrl: Bool = false) {
         showingQueue = mode == "start" || mode == "error"
+        backButton.isHidden = showingQueue
+        backButton.title = mode == "loading" ? "Cancel Loading" : "Back to Queue"
         var data: [String: Any] = ["mode": mode, "prefs": prefs()]
         if let article { data["article"] = article }
         if let url { data["url"] = url.absoluteString }
         if let message { data["message"] = message }
         if focusUrl { data["focusUrl"] = true }
         if mode == "article" {
+            data["requestID"] = token
             if let currentDocID { data["docId"] = currentDocID }
             if let dir = article?["dir"] as? String, !dir.isEmpty { data["dir"] = dir }
         }
@@ -782,7 +802,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             if let id = body["id"] as? String { openDoc(id) }
         case "archive":
             if let id = body["id"] as? String { archiveCurrent(id, markRead: body["markRead"] as? Bool ?? false) }
-        case "backToQueue": showStart()
+        case "backToQueue": backToQueueAction()
+        case "articleFailed":
+            guard body["requestID"] as? Int == token else { return }
+            showStart(message: "TwoUp couldn’t display this article.", url: currentURL)
         case "token":
             if let value = body["value"] as? String { connectReadwise(value) }
         case "disconnect":

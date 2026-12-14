@@ -61,6 +61,10 @@ class MiniNode {
     return this.childNodes[0] || null;
   }
   appendChild(child) {
+    if (child.nodeType === 11) {
+      for (const node of [...child.childNodes]) this.appendChild(node);
+      return child;
+    }
     if (child.parentNode) child.remove();
     child.parentNode = this;
     this.childNodes.push(child);
@@ -486,7 +490,103 @@ test("reader.html preserves structural, layout, and accessibility invariants", (
 });
 
 // ---------------------------------------------------------------------------
-// 5. Sanitizer security tests (executing verbatim sanitizer code from reader.html)
+// 5. Start the entire reader script, including its real initialization order.
+// ---------------------------------------------------------------------------
+
+function startReader(data) {
+  const doc = createMiniDocument(readerHtml.slice(0, readerHtml.indexOf("<script>")));
+  const get = (id) => doc.querySelector(`[id="${id}"]`);
+  doc.getElementById = get;
+  doc.body = doc.querySelector("body");
+  doc.addEventListener = () => {};
+  for (const el of doc.querySelectorAll("*")) {
+    el.dataset = {};
+    el.style = { setProperty() {} };
+    el.classList = { toggle() {}, remove() {} };
+    el.hidden = el.hasAttribute("hidden");
+    el.addEventListener = () => {};
+    el.focus = () => { doc.activeElement = el; };
+    Object.defineProperty(el, "textContent", { writable: true, value: el.textContent });
+  }
+  const book = get("book");
+  book.getBoundingClientRect = () => ({ left: 0 });
+  book.insertAdjacentHTML = (where, html) => {
+    assert.equal(where, "beforeend");
+    book.appendChild(parseHTMLFragment(html, doc).firstChild);
+    // Simulate a second spread without depending on font metrics.
+    get("twoup-end").getBoundingClientRect = () => ({ left: 1200 });
+  };
+  const messages = [];
+  const events = {};
+  const window = {
+    TWOUP: { prefs: {}, url: "https://example.com/article", ...data },
+    innerWidth: 1200, innerHeight: 800,
+    webkit: { messageHandlers: { twoup: { postMessage: (m) => messages.push({ ...m }) } } },
+    addEventListener: (name, handler) => { events[name] = handler; },
+  };
+  vm.runInNewContext(extractInlineScript(readerHtml), {
+    document: doc, window, URL, setTimeout: () => 1, clearTimeout() {},
+    getComputedStyle: () => ({ direction: "ltr" }),
+  });
+  const key = (key) => events.keydown({ key, target: doc.body, preventDefault() {} });
+  return { get, key, messages };
+}
+
+test("an article boots through sanitization, layout and page turns", () => {
+  const article = { title: "Example", content: '<p id="status">The article body</p><script>bad()</script>' };
+  const { get, key } = startReader({ mode: "article", article });
+  assert.match(get("book").innerHTML, /<p>The article body<\/p>/);
+  assert.equal(get("book").querySelector("script"), null);
+  assert.equal(get("status").textContent, "1 / 2");
+  assert.equal(get("previous").disabled, true);
+  assert.equal(get("next").disabled, false);
+  key("ArrowRight");
+  assert.equal(get("status").textContent, "2 / 2");
+  assert.equal(get("previous").disabled, false);
+  assert.equal(get("next").disabled, true);
+  assert.equal(get("mark-read").hidden, true);
+  get("previous").onclick();
+  assert.equal(get("status").textContent, "1 / 2");
+});
+
+test("Escape closes help first and leaves any spread without archiving", () => {
+  const article = { title: "Example", content: "<p>Body</p>" };
+  for (const last of [false, true]) {
+    const { get, key, messages } = startReader({ mode: "article", article, docId: "abc" });
+    if (last) get("next").onclick();
+    assert.equal(get("mark-read").hidden, !last);
+    get("shortcuts").onclick();
+    assert.equal(get("help").hidden, false);
+    key("Escape");
+    assert.equal(get("help").hidden, true);
+    assert.deepEqual(messages, []);
+    key("Escape");
+    assert.deepEqual(messages, [{ type: "backToQueue" }]);
+  }
+});
+
+test("a title with no usable body reports a recoverable error instead of an empty spread", () => {
+  const article = { title: "Example", content: "<h1>Example</h1><form>Sign in</form>" };
+  const { messages } = startReader({ mode: "article", article, requestID: 7 });
+  assert.deepEqual(messages, [{ type: "articleFailed", requestID: 7 }]);
+});
+
+test("Escape cancels loading", () => {
+  const loading = startReader({ mode: "loading" });
+  loading.key("Escape");
+  assert.deepEqual(loading.messages, [{ type: "backToQueue" }]);
+});
+
+test("explicit completion on the last spread still marks a Reader article as read", () => {
+  const article = { title: "Example", content: "<p>Body</p>" };
+  const { get, key, messages } = startReader({ mode: "article", article, docId: "abc" });
+  key("End");
+  get("mark-read").onclick();
+  assert.deepEqual(messages, [{ type: "archive", id: "abc", markRead: true }]);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Sanitizer security tests (executing verbatim sanitizer code from reader.html)
 // ---------------------------------------------------------------------------
 
 function loadSanitizer(articleUrl = "https://example.com/posts/article") {
@@ -602,7 +702,7 @@ test("sanitize() preserves safe https:, mailto:, #hash, resolved relative URLs, 
 });
 
 // ---------------------------------------------------------------------------
-// 6. extract.js behavioral tests (#hash preservation, lazy <picture>, rtl dir)
+// 7. extract.js behavioral tests (#hash preservation, lazy <picture>, rtl dir)
 // ---------------------------------------------------------------------------
 
 test("extract.js preserves #hash anchors, promotes lazy <picture><source data-srcset>, and passes through rtl dir", () => {
