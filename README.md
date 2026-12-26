@@ -22,7 +22,7 @@ cd two-up-reader
 
 - **Read the tab you're on:** with an article open in Safari, Chrome, Arc, Brave, or Edge, launch TwoUp. It reads the front tab and goes full screen. ⌘B does the same later.
 - **Read a URL:** ⌘L and paste it, or ⌘V a URL anywhere in the app. From a terminal: `open -a TwoUp --args https://example.com/article`.
-- **Read your Reader queue:** paste a token from [readwise.io/access_token](https://readwise.io/access_token) on the start screen. Inbox, Later, and Shortlist appear there.
+- **Read your Reader queue:** paste a token from [readwise.io/access_token](https://readwise.io/access_token) on the start screen. Inbox, Later, Shortlist, and Feed (unseen RSS and newsletter items from the last 30 days) appear there.
 
 ### Choosing what to read
 
@@ -43,7 +43,7 @@ Press **X** each time you return to the queue to continue alternating. TwoUp tra
 
 **Back to Queue** in the lower left returns to the start screen from any spread without archiving or marking anything read. While an article is loading, the same button says **Cancel Loading**. Both the button and **File → Back to Queue** (⌘[) work even if the article fails to render.
 
-Use the arrows beside the spread count to turn pages, or click **Shortcuts** for the full keyboard guide. On the last spread of a Reader article, **Mark as read** saves 100% reading progress, moves the article to Archive, and returns to your queue.
+Use the arrows beside the spread count to turn pages, or click **Shortcuts** for the full keyboard guide. On the last spread of a Reader Library article, **Mark as read** saves 100% reading progress, moves the article to Archive, and returns to your queue. On a **Feed** item, **Mark as read** marks it seen with 100% reading progress without moving it into your Library Archive, and **Save to Later** (`S`) moves keepers into Later.
 
 | Key | Action |
 |---|---|
@@ -54,7 +54,8 @@ Use the arrows beside the spread count to turn pages, or click **Shortcuts** for
 | T | Theme: paper, sepia, dark (follows macOS appearance by default) |
 | F | Serif or sans |
 | O | Open the original page in your browser |
-| A | Archive in Readwise Reader and return to the queue. On the last spread, also mark as read. |
+| A | Archive in Readwise Reader (or mark a Feed item seen) and return to the queue. On the last spread, also mark as read. |
+| S | Save a Feed item to Later and return to the queue |
 | ⌘L / ⌘B / ⌘V | New URL / read front browser tab / paste a URL |
 | ? | Show or hide keyboard shortcuts |
 | ⌘[ | Back to queue without archiving |

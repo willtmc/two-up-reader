@@ -173,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var expectingReaderLoad = false
     var expectedReaderBaseURL: URL?
     var currentDocID: String?
+    var currentDocLocation: String?
     var archivingDocIDs = Set<String>()
     var showingQueue = false
     var queueLocation = "later"
@@ -396,6 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         if mode == "article" {
             data["requestID"] = token
             if let currentDocID { data["docId"] = currentDocID }
+            if let currentDocLocation { data["docLocation"] = currentDocLocation }
             if let dir = article?["dir"] as? String, !dir.isEmpty { data["dir"] = dir }
         }
         let html = template.replacingOccurrences(of: "/*__TWOUP_DATA__*/", with: "window.TWOUP = \(jsonLiteral(data));")
@@ -410,6 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         token += 1
         pending = nil
         currentDocID = nil
+        currentDocLocation = nil
         stopLoader()
         window.title = "TwoUp"
         render(message == nil ? "start" : "error", url: url, message: message ?? notice, focusUrl: focusUrl)
@@ -417,12 +420,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     // MARK: Loading and extraction
 
-    func open(_ url: URL, html: String?, docID: String? = nil) {
+    func open(_ url: URL, html: String?, docID: String? = nil, docLocation: String? = nil) {
         token += 1
         let t = token
         pending = PendingLoad(token: t, url: url, html: html)
         currentURL = url
         currentDocID = docID
+        currentDocLocation = docLocation
         render("loading", url: url)
         if html != nil {
             loader.loadHTMLString("<!doctype html><html><head></head><body></body></html>", baseURL: url)
@@ -502,7 +506,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         var state: [String: Any] = ["location": location]
         if let load {
             let action = cached == nil ? "Loading" : "Refreshing"
-            state["message"] = load.waitMessage ?? "\(action) · \(load.items.count.formatted()) readable items found…"
+            let noun = location == "feed" ? "unseen feed items" : "readable items"
+            state["message"] = load.waitMessage ?? "\(action) · \(load.items.count.formatted()) \(noun) found…"
         }
         if progressOnly {
             state["state"] = "progress"
@@ -533,7 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             showQueue(location)
             return
         }
-        let load = QueuePages()
+        let load = QueuePages(location: location)
         queueLoads[location] = load
         showQueue(location)
         fetchQueue(location, key: key, load: load)
@@ -544,10 +549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             queueLoads[location] = nil
             showQueue(location, error: message)
         }
-        var queryItems = [URLQueryItem(name: "location", value: location)]
-        if let cursor = load.cursor {
-            queryItems.append(URLQueryItem(name: "pageCursor", value: cursor))
-        }
+        let queryItems = readwiseQueueQueryItems(location: location, cursor: load.cursor, updatedAfter: load.updatedAfter)
         guard let url = readwiseEndpointURL(path: "/api/v3/list/", queryItems: queryItems) else {
             failQueue("Invalid Readwise queue request.")
             return
@@ -596,6 +598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let t = token
         pending = nil
         currentDocID = nil
+        currentDocLocation = nil
         stopLoader()
         let items = queueCache[queueLocation]?.items ?? queueLoads[queueLocation]?.items ?? []
         let item = items.first { $0["id"] as? String == id }
@@ -627,14 +630,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                     self.showStart(message: "That document is no longer in Reader.")
                     return
                 }
+                let docLocation = (doc["location"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? self.queueLocation
                 let url = (doc["source_url"] as? String).flatMap(normalizeURL) ?? listedURL
                 let html = doc["html_content"] as? String ?? ""
                 if html.isEmpty {
-                    if let url { self.open(url, html: nil, docID: id) } else { self.showStart(message: "Reader has no text for that document.") }
+                    if let url { self.open(url, html: nil, docID: id, docLocation: docLocation) } else { self.showStart(message: "Reader has no text for that document.") }
                     return
                 }
                 func text(_ key: String) -> String { doc[key] as? String ?? "" }
                 self.currentDocID = id
+                self.currentDocLocation = docLocation
                 self.currentURL = url
                 self.window.title = text("title").isEmpty ? "TwoUp" : text("title")
                 self.render("article",
@@ -650,7 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
     }
 
-    func archiveCurrent(_ id: String, markRead: Bool) {
+    func updateCurrentDoc(_ id: String, action: ReadwiseDocAction, markRead: Bool) {
         guard id == currentDocID, !archivingDocIDs.contains(id) else { return }
         guard let key = Keychain.get() else {
             archiveFailed(id, message: "Connect Readwise Reader from the queue, then try again.")
@@ -660,28 +665,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             archiveFailed(id, message: "Invalid Readwise document ID.")
             return
         }
+        let docLocation = currentDocLocation
         archivingDocIDs.insert(id)
-        var update: [String: Any] = ["location": "archive"]
-        if markRead {
-            update["reading_progress"] = 1
-            update["seen"] = true
-        }
+        let update = readwiseUpdateBody(action: action, docLocation: docLocation, markRead: markRead)
         readwiseRequest(url, method: "PATCH", body: update, token: key) { [weak self] result in
             guard let self else { return }
             self.archivingDocIDs.remove(id)
             switch result {
             case .failure(let error):
                 guard self.currentDocID == id else { return }
-                let action = markRead ? "mark as read" : "archive"
-                self.archiveFailed(id, message: "Couldn’t \(action). \(error.localizedDescription)")
+                let verb: String
+                switch action {
+                case .saveToLater:
+                    verb = "save to Later"
+                case .archive:
+                    if markRead {
+                        verb = "mark as read"
+                    } else {
+                        verb = docLocation == "feed" ? "mark as seen" : "archive"
+                    }
+                }
+                self.archiveFailed(id, message: "Couldn’t \(verb). \(error.localizedDescription)")
             case .success:
-                // A list response started before the archive could still contain this document.
+                // A list response started before the update could still contain this document.
                 for load in self.queueLoads.values { load.excludeArchived(id) }
                 for location in self.queueCache.keys {
                     self.queueCache[location]?.items.removeAll { $0["id"] as? String == id }
                 }
+                if action == .saveToLater {
+                    self.queueCache["later"] = nil
+                    self.queueLoads["later"] = nil
+                }
                 if self.currentDocID == id {
-                    self.showStart(notice: markRead ? "Marked as read." : "Archived.")
+                    let notice: String
+                    switch action {
+                    case .saveToLater:
+                        notice = "Saved to Later."
+                    case .archive:
+                        if markRead {
+                            notice = "Marked as read."
+                        } else {
+                            notice = docLocation == "feed" ? "Marked as seen." : "Archived."
+                        }
+                    }
+                    self.showStart(notice: notice)
                 } else if self.showingQueue {
                     self.serveQueue(force: false)
                 }
@@ -726,6 +753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let t = token
         pending = nil
         currentDocID = nil
+        currentDocLocation = nil
         stopLoader()
         render("loading")
 
@@ -868,7 +896,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         case "openDoc":
             if let id = body["id"] as? String { openDoc(id) }
         case "archive":
-            if let id = body["id"] as? String { archiveCurrent(id, markRead: body["markRead"] as? Bool ?? false) }
+            if let id = body["id"] as? String { updateCurrentDoc(id, action: .archive, markRead: body["markRead"] as? Bool ?? false) }
+        case "saveToLater":
+            if let id = body["id"] as? String { updateCurrentDoc(id, action: .saveToLater, markRead: false) }
         case "backToQueue": backToQueueAction()
         case "articleFailed":
             guard body["requestID"] as? Int == token else { return }
