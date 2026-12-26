@@ -44,6 +44,7 @@ enum CoreTests {
         testReadwiseURLs(t)
         testSlimDoc(t)
         testQueuePages(t)
+        testReadwiseFeedSupport(t)
         testQueuePicks(t)
         testJsonLiteral(t)
         testThemeWindowAppearance(t)
@@ -332,6 +333,84 @@ enum CoreTests {
         } catch {
             t.expect(false, "unexpected queue page error: \(error)")
         }
+    }
+
+    static func testReadwiseFeedSupport(_ t: TestRunner) {
+        // 2025-12-26T00:00:00Z -> 30 days earlier is 2025-11-26T00:00:00Z
+        let fixedNow = Date(timeIntervalSince1970: 1_766_707_200)
+        t.expectEqual(
+            readwiseFeedUpdatedAfter(now: fixedNow),
+            "2025-11-26T00:00:00Z",
+            "computes 30-day ISO8601 UTC updatedAfter cutoff"
+        )
+
+        let laterItems = readwiseQueueQueryItems(location: "later")
+        t.expectEqual(
+            laterItems.map { "\($0.name)=\($0.value ?? "")" },
+            ["location=later"],
+            "library queue query omits updatedAfter and cursor when nil"
+        )
+
+        let feedItems = readwiseQueueQueryItems(location: "feed", cursor: "c1", updatedAfter: "2025-11-26T00:00:00Z")
+        t.expectEqual(
+            feedItems.map { "\($0.name)=\($0.value ?? "")" },
+            ["location=feed", "updatedAfter=2025-11-26T00:00:00Z", "pageCursor=c1"],
+            "feed queue query includes location, updatedAfter, and pageCursor"
+        )
+
+        let unseenRSS: [String: Any] = ["id": "f1", "category": "rss", "first_opened_at": NSNull()]
+        let unseenEmpty: [String: Any] = ["id": "f2", "category": "email", "first_opened_at": ""]
+        let unseenMissing: [String: Any] = ["id": "f3", "category": "rss"]
+        let seenRSS: [String: Any] = ["id": "f4", "category": "rss", "first_opened_at": "2025-12-25T10:00:00Z"]
+
+        t.expect(slimDoc(unseenRSS, unseenOnly: true) != nil, "unseenOnly keeps null first_opened_at")
+        t.expect(slimDoc(unseenEmpty, unseenOnly: true) != nil, "unseenOnly keeps empty first_opened_at")
+        t.expect(slimDoc(unseenMissing, unseenOnly: true) != nil, "unseenOnly keeps missing first_opened_at")
+        t.expectNil(slimDoc(seenRSS, unseenOnly: true), "unseenOnly drops seen items")
+        t.expect(slimDoc(seenRSS, unseenOnly: false) != nil, "library queues still include opened items")
+
+        let laterLoad = QueuePages(location: "later", now: fixedNow)
+        t.expectEqual(laterLoad.unseenOnly, false, "later queue is not unseenOnly")
+        t.expectNil(laterLoad.updatedAfter, "later queue has no updatedAfter cutoff")
+
+        let feedLoad = QueuePages(location: "feed", now: fixedNow)
+        t.expectEqual(feedLoad.unseenOnly, true, "feed queue filters to unseen items")
+        t.expectEqual(feedLoad.updatedAfter, "2025-11-26T00:00:00Z", "feed queue pins updatedAfter for the whole pass")
+        do {
+            try feedLoad.append(["results": [seenRSS], "nextPageCursor": "p2"])
+            t.expectEqual(feedLoad.items.count, 0, "all-seen feed page adds zero items")
+            t.expectEqual(feedLoad.cursor, "p2", "all-seen feed page still advances cursor")
+            try feedLoad.append(["results": [unseenRSS, seenRSS, unseenEmpty]])
+            t.expectEqual(feedLoad.items.compactMap { $0["id"] as? String }, ["f1", "f2"], "feed pass keeps only unseen items")
+            t.expectNil(feedLoad.cursor, "feed pass finishes when nextPageCursor is absent")
+        } catch {
+            t.expect(false, "unexpected feed page error: \(error)")
+        }
+
+        let feedMarkRead = readwiseUpdateBody(action: .archive, docLocation: "feed", markRead: true)
+        t.expectEqual(feedMarkRead["seen"] as? Bool, true, "feed markRead sets seen=true")
+        t.expectEqual(feedMarkRead["reading_progress"] as? Int, 1, "feed markRead sets reading_progress=1")
+        t.expectNil(feedMarkRead["location"], "feed markRead does not move item to Library archive")
+
+        let feedMarkSeen = readwiseUpdateBody(action: .archive, docLocation: "feed", markRead: false)
+        t.expectEqual(feedMarkSeen["seen"] as? Bool, true, "feed early A sets seen=true")
+        t.expectNil(feedMarkSeen["reading_progress"], "feed early A omits reading_progress")
+        t.expectNil(feedMarkSeen["location"], "feed early A does not move item to Library archive")
+
+        let feedSaveLater = readwiseUpdateBody(action: .saveToLater, docLocation: "feed", markRead: false)
+        t.expectEqual(feedSaveLater["location"] as? String, "later", "saveToLater sets location=later")
+        t.expectNil(feedSaveLater["seen"], "saveToLater does not mark seen")
+        t.expectNil(feedSaveLater["reading_progress"], "saveToLater does not set reading_progress")
+
+        let libMarkRead = readwiseUpdateBody(action: .archive, docLocation: "later", markRead: true)
+        t.expectEqual(libMarkRead["location"] as? String, "archive", "library markRead moves to archive")
+        t.expectEqual(libMarkRead["reading_progress"] as? Int, 1, "library markRead sets reading_progress=1")
+        t.expectEqual(libMarkRead["seen"] as? Bool, true, "library markRead sets seen=true")
+
+        let libArchive = readwiseUpdateBody(action: .archive, docLocation: "new", markRead: false)
+        t.expectEqual(libArchive["location"] as? String, "archive", "library archive moves to archive")
+        t.expectNil(libArchive["reading_progress"], "library archive omits reading_progress")
+        t.expectNil(libArchive["seen"], "library archive omits seen")
     }
 
     static func testQueuePicks(_ t: TestRunner) {

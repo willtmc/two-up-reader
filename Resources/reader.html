@@ -225,6 +225,7 @@ kbd { font: 11px -apple-system, sans-serif; opacity: 0.85; margin-left: 4px; }
     <button id="next" type="button" aria-label="Next spread" title="Next spread (→)">→</button>
   </div>
   <div class="actions">
+    <button id="save-later" type="button" hidden aria-keyshortcuts="S" title="Save to Later in Readwise Reader and return to the queue">Save to Later <kbd aria-hidden="true">S</kbd></button>
     <button id="mark-read" type="button" hidden aria-keyshortcuts="A" title="Archive in Readwise Reader and return to the queue">Mark as read <kbd aria-hidden="true">A</kbd></button>
     <button id="shortcuts" type="button" aria-label="Keyboard shortcuts" aria-haspopup="dialog" title="Keyboard shortcuts (?)"><span>Shortcuts</span><kbd aria-hidden="true">?</kbd></button>
   </div>
@@ -249,7 +250,8 @@ kbd { font: 11px -apple-system, sans-serif; opacity: 0.85; margin-left: 4px; }
         <tr><th scope="row">T</th><td>Theme (paper, sepia, dark)</td></tr>
         <tr><th scope="row">F</th><td>Serif / sans</td></tr>
         <tr><th scope="row">O</th><td>Open original in browser</td></tr>
-        <tr><th scope="row">A</th><td>Archive and return to queue (mark as read on the last spread)</td></tr>
+        <tr><th scope="row">A</th><td>Archive (or mark Feed item seen) and return to queue (marks read on the last spread)</td></tr>
+        <tr><th scope="row">S</th><td>Save a Feed item to Later and return to queue</td></tr>
         <tr><th scope="row">⌘L / ⌘B / ⌘V</th><td>New URL / read browser tab / paste a URL</td></tr>
         <tr><th scope="row">?</th><td>Show or hide shortcuts</td></tr>
         <tr><th scope="row">⌘[</th><td>Back to queue without archiving</td></tr>
@@ -280,6 +282,7 @@ const footerEl = $("reader-footer");
 const statusEl = $("status");
 const previousEl = $("previous");
 const nextEl = $("next");
+const saveLaterEl = $("save-later");
 const markReadEl = $("mark-read");
 const archiveFeedbackEl = $("archive-feedback");
 const progressEl = $("progress");
@@ -445,7 +448,7 @@ function initPanel() {
   post("queue", { location: prefs.queueLocation || "later" });
 }
 
-const LOCATIONS = [["new", "Inbox"], ["later", "Later"], ["shortlist", "Shortlist"]];
+const LOCATIONS = [["new", "Inbox"], ["later", "Later"], ["shortlist", "Shortlist"], ["feed", "Feed"]];
 const PICKS = [
   ["newest", "Newest", "N", "Read the most recently saved item"],
   ["oldest", "Oldest", "O", "Read the earliest saved item"],
@@ -519,7 +522,12 @@ window.updateQueue = (q) => {
   }).join("");
   let note = "";
   if (q.state === "error") note = `<p class="note err" role="alert">${esc(q.message)}</p>`;
-  else if (!items.length && q.state === "ready") note = `<p class="note">Nothing here.</p>`;
+  else if (!items.length && q.state === "ready") {
+    note = `<p class="note">${location === "feed" ? "No unseen feed items from the last 30 days." : "Nothing here."}</p>`;
+  }
+  const progressText = q.state === "loading"
+    ? q.message
+    : (location === "feed" && q.state === "ready" ? "Unseen · last 30 days" : "");
   const sortTitle = prefs.oldestFirst ? "Show newest saves first" : "Show oldest saves first";
   box.innerHTML = `<div class="controls">
     <div class="head">
@@ -529,7 +537,7 @@ window.updateQueue = (q) => {
     <div class="picks" role="group" aria-label="Choose what to read">Read ${picks}
       <button id="sort-saved" type="button" title="${sortTitle}" aria-label="${sortTitle}">Saved ${prefs.oldestFirst ? "↑" : "↓"}</button>
     </div>
-    <p id="queue-progress" role="status">${q.state === "loading" ? esc(q.message) : ""}</p>
+    <p id="queue-progress" role="status">${esc(progressText)}</p>
   </div>${note}<ol role="list">${rows}</ol>`;
 
   for (const [choice] of PICKS) {
@@ -737,7 +745,11 @@ function initArticle() {
   previousEl.onclick = () => go(-1);
   nextEl.onclick = () => go(1);
   $("shortcuts").onclick = openHelp;
+  saveLaterEl.onclick = () => saveToLater();
   markReadEl.onclick = () => archive(true);
+  if (D.docLocation === "feed") {
+    markReadEl.setAttribute("title", "Mark as read in Readwise Reader Feed and return to the queue");
+  }
 
   bookEl.querySelectorAll("img").forEach((img) => {
     img.removeAttribute("loading");
@@ -802,11 +814,13 @@ function show() {
   const isLast = page === pages - 1;
   previousEl.disabled = page === 0;
   nextEl.disabled = isLast;
+  saveLaterEl.hidden = !D.docId || D.docLocation !== "feed";
   markReadEl.hidden = !D.docId || !isLast;
   progressEl.style.width = (pages > 1 ? (page / (pages - 1)) * 100 : 100) + "%";
 }
 
 function setArchiveFeedback(message, isErr = false) {
+  saveLaterEl.setAttribute("aria-disabled", String(archiving));
   markReadEl.setAttribute("aria-disabled", String(archiving));
   archiveFeedbackEl.setAttribute("role", isErr ? "alert" : "status");
   archiveFeedbackEl.classList.toggle("err", isErr);
@@ -818,6 +832,13 @@ function archive(markRead) {
   archiving = true;
   setArchiveFeedback("Saving to Readwise…", false);
   post("archive", { id: D.docId, markRead });
+}
+
+function saveToLater() {
+  if (!D.docId || D.docLocation !== "feed" || archiving || !helpEl.hidden) return;
+  archiving = true;
+  setArchiveFeedback("Saving to Later…", false);
+  post("saveToLater", { id: D.docId });
 }
 
 window.archiveFailed = (id, message) => {
@@ -849,6 +870,10 @@ function handleArticleKey(e) {
     case "o": case "O": post("original"); break;
     case "a": case "A":
       if (D.docId) { if (!e.repeat) archive(page === pages - 1); }
+      else handled = false;
+      break;
+    case "s": case "S":
+      if (D.docId && D.docLocation === "feed") { if (!e.repeat) saveToLater(); }
       else handled = false;
       break;
     default: handled = false;

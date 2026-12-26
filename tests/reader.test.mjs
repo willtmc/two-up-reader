@@ -620,6 +620,41 @@ test("explicit completion on the last spread still marks a Reader article as rea
   assert.deepEqual(messages, [{ type: "archive", id: "abc", markRead: true }]);
 });
 
+test("Feed tab renders unseen 30-day status and empty state", () => {
+  const { get, updateQueue } = startReader({ mode: "start", prefs: { queueLocation: "feed" } });
+  updateQueue({ state: "ready", location: "feed", items: [{ id: "f1", title: "Review", savedTime: 1700000000 }], complete: true });
+  const tabs = get("queue").querySelectorAll('button[role="tab"]').map((el) => el.getAttribute("data-loc"));
+  assert.deepEqual(tabs, ["new", "later", "shortlist", "feed"]);
+  assert.match(get("queue").textContent, /Feed 1/);
+  assert.equal(get("queue-progress").textContent, "Unseen · last 30 days");
+
+  updateQueue({ state: "ready", location: "feed", items: [], complete: true });
+  assert.match(get("queue").textContent, /No unseen feed items from the last 30 days\./);
+});
+
+test("Feed articles expose Save to Later on any spread and Mark as read on the last spread", () => {
+  const article = { title: "Complete Review", content: "<p>Body</p>" };
+  const feed = startReader({ mode: "article", article, docId: "f1", docLocation: "feed" });
+  assert.equal(feed.get("save-later").hidden, false);
+  assert.equal(feed.get("mark-read").hidden, true);
+  assert.match(feed.get("mark-read").getAttribute("title"), /Feed/);
+  feed.key("s");
+  feed.key("a"); // blocked while in-flight
+  assert.deepEqual(feed.messages, [{ type: "saveToLater", id: "f1" }]);
+
+  const feedLast = startReader({ mode: "article", article, docId: "f2", docLocation: "feed" });
+  feedLast.key("End");
+  assert.equal(feedLast.get("save-later").hidden, false);
+  assert.equal(feedLast.get("mark-read").hidden, false);
+  feedLast.get("mark-read").onclick();
+  assert.deepEqual(feedLast.messages, [{ type: "archive", id: "f2", markRead: true }]);
+
+  const library = startReader({ mode: "article", article, docId: "l1", docLocation: "later" });
+  assert.equal(library.get("save-later").hidden, true);
+  library.key("s");
+  assert.deepEqual(library.messages, []);
+});
+
 // ---------------------------------------------------------------------------
 // 6. Sanitizer security tests (executing verbatim sanitizer code from reader.html)
 // ---------------------------------------------------------------------------

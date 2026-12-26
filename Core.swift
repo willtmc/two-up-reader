@@ -176,11 +176,57 @@ func readwiseReaderBaseURL() -> URL? {
     return components.url
 }
 
+let readwiseFeedWindowDays = 30
+
+func readwiseFeedUpdatedAfter(now: Date = Date(), days: Int = readwiseFeedWindowDays) -> String {
+    now.addingTimeInterval(TimeInterval(-days * 86_400)).formatted(.iso8601)
+}
+
+func readwiseQueueQueryItems(location: String, cursor: String? = nil, updatedAfter: String? = nil) -> [URLQueryItem] {
+    var queryItems = [URLQueryItem(name: "location", value: location)]
+    if let updatedAfter, !updatedAfter.isEmpty {
+        queryItems.append(URLQueryItem(name: "updatedAfter", value: updatedAfter))
+    }
+    if let cursor, !cursor.isEmpty {
+        queryItems.append(URLQueryItem(name: "pageCursor", value: cursor))
+    }
+    return queryItems
+}
+
+enum ReadwiseDocAction: String, Sendable {
+    case archive
+    case saveToLater
+}
+
+func readwiseUpdateBody(action: ReadwiseDocAction, docLocation: String?, markRead: Bool) -> [String: Any] {
+    switch action {
+    case .saveToLater:
+        return ["location": "later"]
+    case .archive:
+        if docLocation == "feed" {
+            var update: [String: Any] = ["seen": true]
+            if markRead {
+                update["reading_progress"] = 1
+            }
+            return update
+        }
+        var update: [String: Any] = ["location": "archive"]
+        if markRead {
+            update["reading_progress"] = 1
+            update["seen"] = true
+        }
+        return update
+    }
+}
+
 // Keeps only readable top-level documents (no highlights, notes, PDFs, videos).
-func slimDoc(_ raw: [String: Any]) -> [String: Any]? {
+func slimDoc(_ raw: [String: Any], unseenOnly: Bool = false) -> [String: Any]? {
     guard let id = raw["id"] as? String, !id.isEmpty,
           raw["parent_id"] == nil || raw["parent_id"] is NSNull,
           ["article", "email", "rss"].contains(raw["category"] as? String ?? "") else { return nil }
+    if unseenOnly, let opened = raw["first_opened_at"] as? String, !opened.isEmpty {
+        return nil
+    }
     var out: [String: Any] = ["id": id]
     for key in ["title", "author", "site_name", "source_url", "word_count", "reading_progress"] {
         if let value = raw[key], !(value is NSNull) { out[key] = value }
@@ -200,11 +246,18 @@ func slimDoc(_ raw: [String: Any]) -> [String: Any]? {
 final class QueuePages {
     enum PageError: Error { case malformed, repeatedCursor }
 
+    let unseenOnly: Bool
+    let updatedAfter: String?
     var waitMessage: String?
     private(set) var cursor: String?
     private(set) var items: [[String: Any]] = []
     private var cursors = Set<String>()
     private var ids = Set<String>()
+
+    init(location: String = "later", now: Date = Date()) {
+        self.unseenOnly = location == "feed"
+        self.updatedAfter = location == "feed" ? readwiseFeedUpdatedAfter(now: now) : nil
+    }
 
     var newestFirst: [[String: Any]] {
         items.sorted { lhs, rhs in
@@ -225,7 +278,7 @@ final class QueuePages {
             cursor = nil
         }
         for raw in results {
-            guard let item = slimDoc(raw), let id = item["id"] as? String, ids.insert(id).inserted else { continue }
+            guard let item = slimDoc(raw, unseenOnly: unseenOnly), let id = item["id"] as? String, ids.insert(id).inserted else { continue }
             items.append(item)
         }
     }
